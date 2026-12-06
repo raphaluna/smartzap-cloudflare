@@ -57,10 +57,13 @@ export async function ensureStatusEventReconciliationSchema(db: D1Database) {
     await db.prepare(sql).run();
     changed = true;
   }
-  await db.prepare(
+  // Só eventos ainda pendentes: sem esse filtro o cron (a cada 15 min)
+  // regravava todas as linhas já ignoradas e cobrava cada uma como escrita no D1.
+  const ignored = await db.prepare(
     `UPDATE status_events SET apply_state='ignored'
-     WHERE event_kind IS NULL OR event_kind <> 'message_status'
-        OR status NOT IN ('delivered','read','failed')`,
+     WHERE apply_state='pending'
+       AND (event_kind IS NULL OR event_kind <> 'message_status'
+            OR status NOT IN ('delivered','read','failed'))`,
   ).run();
   await db.prepare(
     `CREATE INDEX IF NOT EXISTS idx_status_events_pending_application
@@ -76,7 +79,11 @@ export async function ensureStatusEventReconciliationSchema(db: D1Database) {
        VALUES ('0035_status_event_reconciliation.sql')`,
     ).run();
   }
-  return { changed, columns: reconciliationColumns.length };
+  return {
+    changed,
+    columns: reconciliationColumns.length,
+    ignored: ignored.meta.changes ?? 0,
+  };
 }
 
 export function statusEventsDb(db: D1Database) {
