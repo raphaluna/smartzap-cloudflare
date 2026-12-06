@@ -29,7 +29,7 @@ describe("reconciliação de status órfãos", () => {
     await env.DB.prepare(
       "DELETE FROM d1_migrations WHERE name='0035_status_event_reconciliation.sql'",
     ).run();
-    expect(await ensureStatusEventReconciliationSchema(env.DB)).toEqual({
+    expect(await ensureStatusEventReconciliationSchema(env.DB)).toMatchObject({
       changed: false,
       columns: 6,
     });
@@ -38,6 +38,63 @@ describe("reconciliação de status órfãos", () => {
         "SELECT COUNT(*) AS n FROM d1_migrations WHERE name='0035_status_event_reconciliation.sql'",
       ).first(),
     ).toEqual({ n: 0 });
+  });
+
+  it("ignora só eventos pendentes e não regrava os já ignorados numa segunda execução", async () => {
+    const tag = crypto.randomUUID();
+    let seq = 0;
+    const insert = (kind: string | null, status: string, state: string) =>
+      env.DB.prepare(
+        `INSERT INTO status_events(message_id,status,raw,event_kind,event_key,waba_id,apply_state)
+         VALUES(?1,?2,'{}',?3,?4,'waba-ignored',?5)`,
+      ).bind(`wamid.${tag}.${++seq}`, status, kind, `k:${tag}:${seq}`, state).run();
+    await insert("message", "received", "pending"); // não é status → ignora
+    await insert("message_status", "sent", "pending"); // status sem efeito → ignora
+    await insert("message_status", "delivered", "pending"); // aplicável → fica pendente
+    await insert("message", "received", "ignored"); // já ignorado → não toca
+    await insert("message", "received", "ignored");
+
+    // Conta escritas físicas: o SQLite dispara o trigger de UPDATE mesmo quando
+    // o valor gravado é igual ao anterior, que é o custo cobrado pelo D1.
+    await env.DB.batch([
+      env.DB.prepare("CREATE TABLE IF NOT EXISTS _se_writes (n INTEGER NOT NULL)"),
+      env.DB.prepare("DELETE FROM _se_writes"),
+      env.DB.prepare(
+        `CREATE TRIGGER IF NOT EXISTS _se_count AFTER UPDATE ON status_events
+         BEGIN INSERT INTO _se_writes(n) VALUES (1); END`,
+      ),
+    ]);
+    const writes = async () =>
+      (await env.DB.prepare("SELECT COUNT(*) AS n FROM _se_writes").first<{ n: number }>())!.n;
+    try {
+      // Primeira execução: grava só os 2 pendentes ignoráveis desta fixture
+      // (meta.changes aqui inclui as linhas do próprio trigger, por isso não
+      // é comparado com o contador).
+      await ensureStatusEventReconciliationSchema(env.DB);
+      expect(await writes()).toBe(2);
+
+      await env.DB.prepare("DELETE FROM _se_writes").run();
+      const second = await ensureStatusEventReconciliationSchema(env.DB);
+      expect(second.ignored).toBe(0);
+      expect(await writes()).toBe(0);
+    } finally {
+      await env.DB.batch([
+        env.DB.prepare("DROP TRIGGER IF EXISTS _se_count"),
+        env.DB.prepare("DROP TABLE IF EXISTS _se_writes"),
+      ]);
+    }
+
+    const states = await env.DB.prepare(
+      `SELECT event_kind, status, apply_state FROM status_events
+       WHERE waba_id='waba-ignored' AND message_id LIKE ?1 ORDER BY id`,
+    ).bind(`wamid.${tag}.%`).all();
+    expect(states.results).toEqual([
+      { event_kind: "message", status: "received", apply_state: "ignored" },
+      { event_kind: "message_status", status: "sent", apply_state: "ignored" },
+      { event_kind: "message_status", status: "delivered", apply_state: "pending" },
+      { event_kind: "message", status: "received", apply_state: "ignored" },
+      { event_kind: "message", status: "received", apply_state: "ignored" },
+    ]);
   });
 
   it("aplica callback que chegou antes de message_id ser persistido", async () => {
